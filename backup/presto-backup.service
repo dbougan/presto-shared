@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the Presto servers' data, encrypted
+After=network-online.target pve-guests.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/presto-backup
+# May wait for another upload to finish first.
+TimeoutStartSec=infinity

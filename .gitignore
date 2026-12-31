@@ -1,0 +1,6 @@
+/out/
+*.test
+*.key
+*.age-identity
+/local/
+*.swp

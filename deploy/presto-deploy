@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Installs new versions of the servers in their containers. Runs on the Proxmox host, as root.
+# It lets an SSH key deploy without being able to do or read anything else: see README.md.
+#
+#   presto-deploy put SERVICE SHA256        the program comes on standard input
+#   presto-deploy status SERVICE
+#   presto-deploy rollback SERVICE          back to the version before (and forth again)
+#   presto-deploy activate SERVICE SHA256   install the version that waits for approval
+#   presto-deploy remote                    for authorized_keys: takes one of the commands above
+#                                           from SSH, but never activate
+#
+# /etc/presto-deploy/config, one line for each server:  SERVICE CONTAINER FOLDER MODE
+#   direct    put installs the program at once
+#   approve   put only leaves it here, until root runs activate
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CONFIG=/etc/presto-deploy/config
+STATE=/var/lib/presto-deploy
+MAX=$((200 * 1024 * 1024))
+
+stop() { echo "STOP: $*" >&2; exit 1; }
+
+remote=
+if [[ ${1:-} == remote ]]; then
+  remote=1
+  # Only split into words, never run by a shell.
+  read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}" || true
+  set -- "${words[@]}"
+fi
+action=${1:-} service=${2:-} sha=${3:-}
+case $action in
+  put | activate) (($# == 3)) || stop "$action needs a service and a SHA-256" ;;
+  status | rollback) (($# == 2)) || stop "$action needs a service" ;;
+  *) stop "use put, status or rollback" ;;
+esac
+[[ $service =~ ^[a-z][a-z0-9-]{0,63}$ ]] || stop "not the name of a service"
+[[ -z $sha || $sha =~ ^[0-9a-f]{64}$ ]] || stop "not a SHA-256"
+
+ct='' dir='' mode=''
+while read -r s c d m _; do
+  if [[ $s == "$service" ]]; then ct=$c dir=$d mode=$m; fi
+done <"$CONFIG"
+[[ -n $ct ]] || stop "$service is not in the configuration"
+[[ $ct =~ ^[0-9]+$ && $dir =~ ^/srv/[a-z0-9-]+$ && $mode =~ ^(direct|approve)$ ]] ||
+  stop "the configuration of $service is wrong"
+program=$dir/bin/$service
+waiting=$STATE/$service.waiting
+
+if [[ $remote ]]; then
+  [[ $action != activate ]] || stop "only root on the host can activate"
+  [[ $action != rollback || $mode == direct ]] || stop "only root on the host can roll back $service"
+fi
+
+# No standard input: it would swallow the program that is being sent.
+inside() { pct exec "$ct" -- "$@" </dev/null; }
+by=root
+[[ -z $remote ]] || by='deploy key'
+note() { logger -t presto-deploy "$* ($by)" || true; }
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+
+lock() {
+  exec 9>"$STATE/lock"
+  flock -w 120 9 || stop "another deployment is running"
+}
+
+# Says only whether it runs: the log may contain private things.
+restart() {
+  inside systemctl restart "$service" || stop "$service did not start"
+  for _ in 1 2 3; do
+    sleep 1.5
+    inside systemctl is-active --quiet "$service" ||
+      stop "$service does not keep running. The version before is still there: rollback $service"
+  done
+  echo "$service is running."
+}
+
+install_program() {
+  pct push "$ct" "$1" "$program.new" --perms 0755 </dev/null
+  # shellcheck disable=SC2016
+  inside sh -c 'if [ -e "$1" ]; then cp -p "$1" "$1.old" || exit 1; fi; mv "$1.new" "$1"' sh "$program"
+  note "installed $service $2"
+  echo "Installed $service $2."
+  restart
+}
+
+mkdir -p "$STATE"
+tmp=
+trap '[[ -z $tmp ]] || rm -f "$tmp"' EXIT
+
+case $action in
+  put)
+    tmp=$(mktemp "$STATE/in.XXXXXX")
+    timeout 600 head -c $((MAX + 1)) >"$tmp" || stop "the program did not arrive"
+    (($(stat -c %s "$tmp") <= MAX)) || stop "the program is too large"
+    [[ $(sum "$tmp") == "$sha" ]] || stop "the program arrived damaged, or the SHA-256 is wrong"
+    [[ $(head -c 4 "$tmp" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] || stop "that is not a program"
+    lock
+    if [[ $mode == direct ]]; then
+      install_program "$tmp" "$sha"
+    else
+      mv "$tmp" "$waiting"
+      tmp=
+      note "waiting $service $sha"
+      echo "$service waits for approval. To install it, root runs on the host:"
+      echo "  /usr/local/sbin/presto-deploy activate $service $sha"
+    fi
+    ;;
+  activate)
+    lock
+    [[ -f $waiting ]] || stop "no version of $service is waiting"
+    [[ $(sum "$waiting") == "$sha" ]] || stop "another version is waiting: $(sum "$waiting")"
+    install_program "$waiting" "$sha"
+    rm -f "$waiting"
+    ;;
+  rollback)
+    lock
+    inside test -e "$program.old" || stop "there is no version before"
+    # shellcheck disable=SC2016
+    inside sh -c 'cp -p "$1" "$1.new" && mv "$1.old" "$1" && mv "$1.new" "$1.old"' sh "$program"
+    note "rolled back $service"
+    echo "Back to the version before."
+    restart
+    ;;
+  status)
+    echo "state: $(inside systemctl is-active "$service" || true)"
+    echo "installed: $(inside sha256sum "$program" | cut -d' ' -f1)"
+    if [[ -f $waiting ]]; then echo "waiting: $(sum "$waiting")"; fi
+    ;;
+esac

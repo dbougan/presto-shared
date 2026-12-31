@@ -1,0 +1,83 @@
+#!/bin/bash
+# Nightly backup of the Presto servers' own data, on the Proxmox host. From each
+# container: /srv/NAME without programs, large files and update packages, with a
+# clean copy of its databases. Encrypted before it is written to any disk; only the
+# key in the password manager opens it. Then to the relay container, which uploads.
+# One container failing doesn't stop the others, but the run exits non-zero.
+#   presto-backup [CONFIG]      default /etc/presto-backup/config
+set -uo pipefail
+umask 077
+CONF=${1:-/etc/presto-backup/config}
+CONTAINERS="" RELAY_CT="" RELAY_UPLOAD="" KEEP_LOCAL=7 RECIPIENT=/etc/presto-backup/recipient.txt
+DIR=/var/lib/presto-backup AGE=age
+log() { echo "$*"; }
+# shellcheck source=/dev/null
+. "$CONF" || exit 1
+[ -n "$CONTAINERS" ] && [ -s "$RECIPIENT" ] || { log "ERROR: CONTAINERS or the public key is missing"; exit 1; }
+mkdir -p "$DIR"
+exec 9>"$DIR/lock"
+flock -n 9 || { log "ERROR: another run is active"; exit 1; }
+
+# Runs in the container. The copies are in memory only and removed at the end.
+read -r -d '' INSIDE <<'EOS'
+set -eu
+umask 077
+set -- /srv/*/
+[ $# = 1 ] && [ -d "$1" ] || { echo "not exactly one folder in /srv" >&2; exit 1; }
+T=$(mktemp -d /dev/shm/backup.XXXXXX)
+trap 'rm -rf "$T"' EXIT
+chmod 711 "$T"
+mkdir "$T/all"
+cd "$1"
+kb=$(find . -xdev \( -path ./bin -o -path ./data/updates \) -prune -o -type f -printf '%k\n' | awk '{s+=$1} END{print s+0}')
+[ "$kb" -lt 200000 ] || { echo "$kb kB: more than expected, not backed up" >&2; exit 1; }
+# -xdev: what lies on a disk of its own is not in this backup.
+find . -xdev \( -path ./bin -o -path ./data/updates \) -prune -o \
+  -type f ! -name '*.db-wal' ! -name '*.db-shm' -print0 |
+  xargs -0 cp -a --parents -t "$T/all"
+chown --reference=. "$T/all"
+chmod --reference=. "$T/all"
+find . -xdev \( -path ./bin -o -path ./data/updates \) -prune -o -type f -name '*.db' -print |
+while read -r db; do
+  # As the server's user: root could leave files that the server can't open.
+  u=$(stat -c %U "$db")
+  rm -rf "$T/db"
+  install -d -o "$u" -m 700 "$T/db"
+  runuser -u "$u" -- sqlite3 -cmd '.timeout 20000' "$db" ".backup $T/db/copy" </dev/null
+  r=$(runuser -u "$u" -- sqlite3 "$T/db/copy" 'PRAGMA integrity_check' </dev/null)
+  [ "$r" = ok ] || { echo "$db: damaged" >&2; exit 1; }
+  cat "$T/db/copy" > "$T/all/$db"
+done
+tar -C "$T/all" -cf - .
+EOS
+
+failed="" pushed=0
+backup() {
+  local id=$1 name part
+  name=presto-data-$id-$(date +%Y_%m_%d-%H_%M_%S).tar.zst.age
+  part=$DIR/.$name
+  if ! pct exec "$id" -- sh -c "$INSIDE" </dev/null | zstd -q -c | "$AGE" -R "$RECIPIENT" > "$part" ||
+    [ "$(stat -c %s "$part")" -lt 2000 ]; then
+    rm -f "$part"
+    return 1
+  fi
+  mv "$part" "$DIR/$name"
+  log "container $id: $name ($(du -h --apparent-size "$DIR/$name" | cut -f1))"
+  # shellcheck disable=SC2012
+  ls -1 "$DIR"/presto-data-"$id"-*.age | sort -r | tail -n +$((KEEP_LOCAL + 1)) | xargs -r rm --
+  [ -n "$RELAY_CT" ] || return 0
+  # A hidden name first, so that the relay never sees half a file.
+  pct push "$RELAY_CT" "$DIR/$name" "/data/incoming/.$name" &&
+    pct exec "$RELAY_CT" -- mv "/data/incoming/.$name" "/data/incoming/$name" && pushed=$((pushed + 1))
+}
+for id in $CONTAINERS; do
+  backup "$id" || { log "ERROR: container $id: backup failed"; failed+=" $id"; }
+done
+if [ "$pushed" -gt 0 ]; then
+  # RELAY_UPLOAD: a command in the relay container. Through cat, so that the log has the relay's output too.
+  # shellcheck disable=SC2086
+  if [ -z "$RELAY_UPLOAD" ]; then log "ERROR: RELAY_UPLOAD isn't set in $CONF"; failed+=" upload"
+  else pct exec "$RELAY_CT" -- $RELAY_UPLOAD > >(cat) 2>&1 9>&- || failed+=" upload"; fi
+fi
+[ -z "$failed" ] || { log "finished with failures:$failed"; exit 1; }
+log "done"
